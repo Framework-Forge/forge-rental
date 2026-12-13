@@ -4,6 +4,10 @@ RentalService = RentalService or {
     activeRentals = {},
     debts = {},
 }
+local boss = 'forge-boss'
+local adminAce = 'forge-rental.admin'
+local defaultAdminCommand = 'rentaladmin'
+local adminCommand
 
 local function debug(level, message)
     local api = pr_lib and pr_lib.debug
@@ -237,14 +241,14 @@ function RentalService.saveDebts()
 end
 
 function RentalService.saveConfig(config)
-    RentalService.config = normalizeConfig(config or RentalService.config)
-    rebuildLocationLookup()
-
-    local saved, result = pr_lib.saveJson(ForgeRental.configPath, RentalService.config)
+    local updated = normalizeConfig(config or RentalService.config)
+    local saved, result = pr_lib.saveJson(ForgeRental.configPath, updated)
     if not saved then
         return false, result or 'json_save_failed'
     end
 
+    RentalService.config = updated
+    rebuildLocationLookup()
     return true, result
 end
 
@@ -265,11 +269,14 @@ local function refreshClients()
 end
 
 local function hasAdminAccess(source)
+    source = tonumber(source)
+    if not source or source < 0 then return false end
     if source == 0 then return true end
-    if IsPlayerAceAllowed(source, 'forge-rental.admin') then return true end
+    if IsPlayerAceAllowed(source, adminAce) then return true end
 
-    local command = RentalService.config and RentalService.config.command or 'rentaladmin'
-    return IsPlayerAceAllowed(source, ('command.%s'):format(command)) or IsPlayerAceAllowed(source, 'command.rentaladmin')
+    local command = adminCommand or defaultAdminCommand
+    return IsPlayerAceAllowed(source, 'command.' .. command)
+        or IsPlayerAceAllowed(source, 'command.' .. defaultAdminCommand)
 end
 
 local function getPlayerFullName(source)
@@ -669,34 +676,49 @@ PRCore.callback.register('forge-rental:server:payDebts', function(source)
     return ok, result
 end)
 
-PRCore.callback.register('forge-rental:server:adminGetConfig', function(source)
+local function recordAdminAction(source, detail)
+    if GetResourceState(boss) ~= 'started' then return end
+    CreateThread(function()
+        pcall(function()
+            exports[boss]:RecordContextMutation(source, GetCurrentResourceName(), detail)
+        end)
+    end)
+end
+
+pr_lib.callback.register('forge-rental:server:adminGetConfig', function(source)
     if not hasAdminAccess(source) then return false, 'no_permission' end
     return true, RentalService.config
 end)
 
-PRCore.callback.register('forge-rental:server:adminSaveConfig', function(source, config)
+pr_lib.callback.register('forge-rental:server:adminSaveConfig', function(source, config)
     if not hasAdminAccess(source) then return false, 'no_permission' end
+    if type(config) ~= 'table' then return false, 'invalid_config' end
 
     local ok, result = RentalService.saveConfig(config)
     if not ok then return false, result end
 
     refreshClients()
+    recordAdminAction(source, 'Configuração do Forge Rental salva')
     return true, RentalService.config
 end)
 
-PRCore.callback.register('forge-rental:server:adminReloadConfig', function(source)
+pr_lib.callback.register('forge-rental:server:adminReloadConfig', function(source)
     if not hasAdminAccess(source) then return false, 'no_permission' end
 
     RentalService.loadConfig()
     refreshClients()
+    recordAdminAction(source, 'Configuração do Forge Rental recarregada')
 
     return true, RentalService.config
 end)
 
 RentalService.loadConfig()
 RentalService.loadDebts()
+adminCommand = RentalService.config.command or defaultAdminCommand
 
 local function openAdminMenu(source, origin)
+    source = tonumber(source)
+    if not source or source < 1 then return end
     if not hasAdminAccess(source) then
         notifyPlayer(source, locale('Admin.NoPermission'), 'error')
         return
@@ -710,15 +732,52 @@ RegisterNetEvent('forge-rental:server:openAdminMenu', function(origin)
     openAdminMenu(source, origin)
 end)
 
-pr_lib.addCommand(RentalService.config.command or 'rentaladmin', {
+pr_lib.addCommand(adminCommand, {
     help = locale('Admin.CommandHelp'),
     restricted = 'group.admin',
+    ace = adminAce,
+    canAccess = hasAdminAccess,
+    suggestionAccess = hasAdminAccess,
 }, function(source)
     openAdminMenu(source)
 end)
 
+local resource = GetCurrentResourceName()
+local bossRegistered = false
+local function registerBossPlugin()
+    if bossRegistered or GetResourceState(boss) ~= 'started' or GetResourceState(resource) ~= 'started' then return end
+    local search = {}
+    for _, key in ipairs({ 'Settings', 'Locations', 'CreateLocation', 'EditLocation', 'RepositionLocation',
+        'Stock', 'AddVehicle', 'EditVehicle', 'Spawns', 'AddSpawn', 'UpdateSpawn', 'Reload' }) do
+        search[#search + 1] = locale('Admin.' .. key)
+    end
+    local ok, accepted, reason = pcall(function()
+        return exports[boss]:RegisterPlugin({
+            id = resource,
+            label = 'Forge Rental',
+            icon = 'bi-car-front',
+            category = 'veiculos',
+            categoryLabel = 'Veículos',
+            description = 'Gerencie pontos de aluguel, veículos do estoque, spawns e cobranças.',
+            requiredPerms = { adminAce, 'command.' .. adminCommand, 'command.' .. defaultAdminCommand },
+            context = { handler = 'ForgeBossContext' },
+            search = search,
+        })
+    end)
+    bossRegistered = ok and accepted == true
+    if not bossRegistered then
+        print(('[forge-rental] Plugin do Forge Boss indisponível: %s'):format(tostring(reason or accepted)))
+    end
+end
+
+AddEventHandler('forge-boss:server:pluginsReady', registerBossPlugin)
+AddEventHandler('onServerResourceStart', function(name)
+    if name == resource or name == boss then registerBossPlugin() end
+end)
+
 AddEventHandler('onResourceStop', function(resourceName)
-    if resourceName ~= GetCurrentResourceName() then return end
+    if resourceName == boss then bossRegistered = false end
+    if resourceName ~= resource then return end
 
     for netId in pairs(RentalService.activeRentals) do
         local vehicle = NetworkGetEntityFromNetworkId(netId)

@@ -7,6 +7,14 @@ RentalClient = RentalClient or {
 }
 
 local notify
+local boss = 'forge-boss'
+local bossRoot = 'forge-rental:admin'
+local bossHost
+
+local function adminNotify(description, kind)
+    if bossHost and bossHost.active() and bossHost.notify(description, kind == 'inform' and 'info' or kind) then return end
+    notify(description, kind)
+end
 
 local function trim(value)
     if pr_lib.utils and pr_lib.utils.trim then return pr_lib.utils.trim(value) end
@@ -64,13 +72,31 @@ local function placementToPosition(placement)
     }
 end
 
+local function startAdminPlacement(place, model, slots, cb)
+    local options = { preview = true }
+    if not bossHost or not bossHost.active() then
+        if place(model, slots, cb, options) == false then cb(nil) end
+        return
+    end
+
+    local session = bossHost.session()
+    if not session then return end
+    local result = bossHost.world(function()
+        local completion = promise.new()
+        local started = place(model, slots, function(position) completion:resolve(position) end, options)
+        if started == false then return end
+        return Citizen.Await(completion)
+    end)
+    if bossHost.session() == session then cb(result) end
+end
+
 local function placeRentalEntity(model, entityType, cb)
     entityType = trim(entityType) ~= '' and trim(entityType) or 'ped'
     model = trim(model) ~= '' and trim(model) or (entityType == 'object' and 'prop_parkingpay' or 's_m_m_highsec_01')
 
     local api = pr_lib.devtools
     if not api then
-        notify(locale('Admin.DevtoolsUnavailable'), 'error')
+        adminNotify(locale('Admin.DevtoolsUnavailable'), 'error')
         cb(nil)
         return
     end
@@ -80,16 +106,16 @@ local function placeRentalEntity(model, entityType, cb)
     end
 
     if entityType == 'object' and type(api.placeObject) == 'function' then
-        api.placeObject(model, 1, done, { preview = true })
+        startAdminPlacement(api.placeObject, model, 1, done)
         return
     end
 
     if type(api.placePed) == 'function' then
-        api.placePed(model, 1, done, { preview = true })
+        startAdminPlacement(api.placePed, model, 1, done)
         return
     end
 
-    notify(locale('Admin.DevtoolsUnavailable'), 'error')
+    adminNotify(locale('Admin.DevtoolsUnavailable'), 'error')
     cb(nil)
 end
 
@@ -98,12 +124,12 @@ local function placeVehicleSpawns(model, cb)
 
     local api = pr_lib.devtools
     if not api or type(api.placeVehicle) ~= 'function' then
-        notify(locale('Admin.DevtoolsUnavailable'), 'error')
+        adminNotify(locale('Admin.DevtoolsUnavailable'), 'error')
         cb(nil)
         return
     end
 
-    api.placeVehicle(model, 0, function(result)
+    startAdminPlacement(api.placeVehicle, model, 0, function(result)
         local spawns = {}
         if type(result) == 'table' then
             if result.x then
@@ -117,7 +143,7 @@ local function placeVehicleSpawns(model, cb)
         end
 
         cb(spawns)
-    end, { preview = true })
+    end)
 end
 
 function notify(description, notifyType)
@@ -133,7 +159,16 @@ local function registerContext(context)
     pr_lib.menus.ShowContext(context.id)
 end
 
+local function registerAdminContext(context)
+    if not bossHost or not bossHost.active() then return registerContext(context) end
+    context.id = bossRoot .. ':' .. context.id
+    if context.menu then context.menu = bossRoot .. ':' .. context.menu end
+    bossHost.registerContext(context)
+    bossHost.showContext(context.id)
+end
+
 local function inputDialog(title, rows)
+    if bossHost and bossHost.active() then return bossHost.inputDialog(title, rows, { allowCancel = true }) end
     return pr_lib.menus.InputDialog(title, rows, { allowCancel = true })
 end
 
@@ -610,29 +645,36 @@ PRCore.callback.register('forge-rental:client:createVehicle', function(model, sp
     return netId, plate
 end)
 
+local function adminRequest(action, ...)
+    local ok, accepted, result = pcall(pr_lib.callback.await, 'forge-rental:server:' .. action, 10000, ...)
+    if ok and accepted == true and type(result) == 'table' then return true, result end
+    return false, ok and (result or 'invalid_response') or accepted
+end
+
 local function saveAdminConfig()
-    local ok, result = pr_lib.callback.await('forge-rental:server:adminSaveConfig', 10000, RentalClient.adminConfig)
+    if bossHost and bossHost.active() and not bossHost.session() then return false end
+    local ok, result = adminRequest('adminSaveConfig', RentalClient.adminConfig)
 
     if not ok then
-        notify(locale('Notify.ConfigSaveFailed', tostring(result)), 'error')
+        adminNotify(locale('Notify.ConfigSaveFailed', tostring(result)), 'error')
         return false
     end
 
     RentalClient.adminConfig = result
-    notify(locale('Notify.ConfigSaved'), 'success')
+    adminNotify(locale('Notify.ConfigSaved'), 'success')
     return true
 end
 
 local function reloadAdminConfig()
-    local ok, result = pr_lib.callback.await('forge-rental:server:adminReloadConfig', 10000)
+    local ok, result = adminRequest('adminReloadConfig')
 
     if not ok then
-        notify(locale('Notify.ConfigLoadFailed', tostring(result)), 'error')
+        adminNotify(locale('Notify.ConfigLoadFailed', tostring(result)), 'error')
         return false
     end
 
     RentalClient.adminConfig = result
-    notify(locale('Notify.ConfigReloaded'), 'success')
+    adminNotify(locale('Notify.ConfigReloaded'), 'success')
     return true
 end
 
@@ -640,7 +682,7 @@ local function openAdminMain()
     local config = RentalClient.adminConfig
     local locations = getLocations(config)
 
-    registerContext({
+    registerAdminContext({
         id = 'forge_rental_admin_main',
         title = locale('Admin.Title'),
         menu = RentalClient.adminParent and 'forge_core_main' or nil,
@@ -759,7 +801,7 @@ function RentalClient.openAdminLocations()
         }
     end
 
-    registerContext({
+    registerAdminContext({
         id = 'forge_rental_admin_locations',
         title = locale('Admin.Locations'),
         menu = 'forge_rental_admin_main',
@@ -804,7 +846,7 @@ function RentalClient.createLocation()
     local locations = getLocations(RentalClient.adminConfig)
 
     if findLocation(RentalClient.adminConfig, id) then
-        notify(locale('Admin.DuplicateLocation'), 'error')
+        adminNotify(locale('Admin.DuplicateLocation'), 'error')
         return RentalClient.openAdminLocations()
     end
 
@@ -825,15 +867,15 @@ function RentalClient.createLocation()
         vehicleSpawn = {},
     }
 
-    notify(locale('Admin.PlaceEntityPrompt'), 'inform')
+    adminNotify(locale('Admin.PlaceEntityPrompt'), 'inform')
     placeRentalEntity(location.model, location.entityType, function(coords)
         if not coords then
-            notify(locale('Admin.PlacementCancelled'), 'error')
+            adminNotify(locale('Admin.PlacementCancelled'), 'error')
             return RentalClient.openAdminLocations()
         end
 
         location.coords = coords
-        notify(locale('Admin.PlaceSpawnsPrompt'), 'inform')
+        adminNotify(locale('Admin.PlaceSpawnsPrompt'), 'inform')
         placeVehicleSpawns('sultan', function(spawns)
             location.vehicleSpawn = type(spawns) == 'table' and spawns or {}
             locations[#locations + 1] = location
@@ -847,7 +889,7 @@ function RentalClient.openLocation(locationId)
     local location = findLocation(RentalClient.adminConfig, locationId)
     if not location then return RentalClient.openAdminLocations() end
 
-    registerContext({
+    registerAdminContext({
         id = ('forge_rental_admin_location_%s'):format(location.id),
         title = location.label,
         menu = 'forge_rental_admin_locations',
@@ -891,10 +933,10 @@ function RentalClient.openLocation(locationId)
                 description = locale('Admin.RepositionLocationDescription'),
                 icon = 'crosshair',
                 onSelect = function()
-                    notify(locale('Admin.PlaceEntityPrompt'), 'inform')
+                    adminNotify(locale('Admin.PlaceEntityPrompt'), 'inform')
                     placeRentalEntity(location.model, location.entityType, function(coords)
                         if not coords then
-                            notify(locale('Admin.PlacementCancelled'), 'error')
+                            adminNotify(locale('Admin.PlacementCancelled'), 'error')
                             return RentalClient.openLocation(location.id)
                         end
 
@@ -1026,7 +1068,7 @@ function RentalClient.openStock(locationId)
         }
     end
 
-    registerContext({
+    registerAdminContext({
         id = ('forge_rental_admin_stock_%s'):format(location.id),
         title = locale('Admin.Stock'),
         menu = ('forge_rental_admin_location_%s'):format(location.id),
@@ -1058,7 +1100,7 @@ function RentalClient.addStock(locationId)
 
     local model = normalizeId(result[1])
     if findStock(location, model) then
-        notify(locale('Admin.DuplicateVehicle'), 'error')
+        adminNotify(locale('Admin.DuplicateVehicle'), 'error')
         return RentalClient.openStock(location.id)
     end
 
@@ -1136,7 +1178,7 @@ function RentalClient.openSpawns(locationId)
             onSelect = function()
                 placeVehicleSpawns(previewModel, function(spawns)
                     if type(spawns) ~= 'table' or #spawns < 1 then
-                        notify(locale('Admin.PlacementCancelled'), 'error')
+                        adminNotify(locale('Admin.PlacementCancelled'), 'error')
                         return RentalClient.openSpawns(location.id)
                     end
 
@@ -1163,7 +1205,7 @@ function RentalClient.openSpawns(locationId)
         }
     end
 
-    registerContext({
+    registerAdminContext({
         id = ('forge_rental_admin_spawns_%s'):format(location.id),
         title = locale('Admin.Spawns'),
         menu = ('forge_rental_admin_location_%s'):format(location.id),
@@ -1178,7 +1220,7 @@ function RentalClient.openSpawn(locationId, spawnIndex)
     local spawn = location.vehicleSpawn[spawnIndex]
     local previewModel = location.stock and location.stock[1] and location.stock[1].model or 'sultan'
 
-    registerContext({
+    registerAdminContext({
         id = ('forge_rental_admin_spawn_%s_%s'):format(location.id, spawnIndex),
         title = locale('Admin.SpawnTitle', spawnIndex),
         menu = ('forge_rental_admin_spawns_%s'):format(location.id),
@@ -1200,7 +1242,7 @@ function RentalClient.openSpawn(locationId, spawnIndex)
                 onSelect = function()
                     placeVehicleSpawns(previewModel, function(spawns)
                         if type(spawns) ~= 'table' or not spawns[1] then
-                            notify(locale('Admin.PlacementCancelled'), 'error')
+                            adminNotify(locale('Admin.PlacementCancelled'), 'error')
                             return RentalClient.openSpawn(location.id, spawnIndex)
                         end
 
@@ -1229,12 +1271,36 @@ PRCore.callback.register('forge-rental:client:refreshConfig', function(config)
     return true
 end)
 
-PRCore.callback.register('forge-rental:client:openAdminMenu', function(config, parent)
+pr_lib.callback.register('forge-rental:client:openAdminMenu', function(config, parent)
+    if type(config) ~= 'table' or (bossHost and bossHost.active()) then return false end
     RentalClient.adminConfig = config
     RentalClient.adminParent = parent == 'forge-core' and parent or nil
     openAdminMain()
     return true
 end)
+
+assert(pr_lib.addExports('ForgeBossContext', function(packet, publish)
+    if GetInvokingResource() ~= boss or type(packet) ~= 'table' then return { error = 'no_permission' } end
+    if packet.op == 'open' and pr_lib.menus.GetOpenContextMenu() then return { error = 'plugin_busy' } end
+    if not bossHost then
+        local create = pr_lib.load('@forge-boss/context_adapter', nil, true)
+        if not create then return { error = 'plugin_unavailable' } end
+        bossHost = create(bossRoot, function()
+            local token = bossHost.session()
+            local ok, config = adminRequest('adminGetConfig')
+            if bossHost.session() ~= token then return end
+            if not ok then
+                local reason = config == 'no_permission' and locale('Admin.NoPermission')
+                    or locale('Notify.ConfigLoadFailed', tostring(config))
+                return bossHost.notify(reason, 'error')
+            end
+            RentalClient.adminConfig = config
+            RentalClient.adminParent = nil
+            openAdminMain()
+        end)
+    end
+    return bossHost.handle(packet, publish)
+end))
 
 CreateThread(function()
     Wait(1000)
